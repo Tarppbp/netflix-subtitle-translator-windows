@@ -1,17 +1,28 @@
 (() => {
   const selector = ".player-timedtext";
   const lineSelector = ".player-timedtext-text-container";
-  const state = {read: 0, shown: 0, cacheHits: 0, failed: false, samples: []};
+  const state = {read: 0, shown: 0, cacheHits: 0, failures: 0, failed: false, samples: []};
+  // Scoped to a single episode, language pair, model and context mode. Never written to disk.
+  const replay = new Map();
+  const session = Math.random().toString(36).slice(2);
+  const episodeId = () => /^\/watch\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? "";
   let config = {...subtitleSettings}, route = "", source, video, seen = "", current = "", zh = "";
   let checkingDesktop = false;
-  let token = 0, debounce, lastStarted = -1, context = [], active = false, seek = false;
+  let token = 0, debounce, context = [], inFlight = null, seek = false;
+  let seekFrom = "", seekDelay, stopped = false;
   let arrival = 0;
   const host = document.createElement("div");
   host.setAttribute("aria-live", "off");
   const root = host.attachShadow({mode: "closed"});
   const caption = document.createElement("div");
   root.append(caption);
-  const observer = new MutationObserver(schedule);
+  const observer = new MutationObserver(() => {
+    if (!source?.isConnected || route !== episodeId()) sync();
+    else schedule(true);
+  });
+  const structure = new MutationObserver(() => {
+    if (!source?.isConnected || !video?.isConnected || route !== episodeId()) sync();
+  });
   let mediaEvents = new AbortController();
 
   function visibleLines() {
@@ -39,9 +50,10 @@
   function render() {
     const full = document.fullscreenElement;
     const parent = full instanceof HTMLVideoElement ? null : (full ?? document.body);
-    const canShow = Boolean(config.enabled && route && video && parent);
+    const canShow = Boolean(config.enabled && route && video?.isConnected && parent && !seek);
     const visible = seen === current ? zh : "";
-    document.documentElement.toggleAttribute("data-local-zh-hidden", canShow && config.chineseOnly);
+    document.documentElement.toggleAttribute("data-local-zh-hidden",
+      Boolean(canShow && seen && config.chineseOnly && !(state.failed && config.fallbackOnError)));
     if (!canShow || !visible) {
       host.remove();
       return;
@@ -65,15 +77,22 @@
       background: "rgba(0,0,0," + config.background / 100 + ")", borderRadius: "6px",
       padding: config.background ? "4px 10px" : "0"
     });
-    caption.textContent = visible;
+    if (caption.textContent !== visible) caption.textContent = visible;
   }
 
   function read() {
-    if (!source?.isConnected || !source.getClientRects().length || !config.enabled || seek) return "";
+    if (!config.enabled || seek || !video?.isConnected || !source?.isConnected || !source.getClientRects().length) return "";
     const lines = visibleLines();
     const text = (lines.length ? lines.map(node => node.innerText.trim()).filter(Boolean).join("\n")
       : source.innerText).trim();
     return text.length <= 500 ? text : "";
+  }
+
+  function cancelRequest() {
+    if (inFlight === null) return;
+    const revision = inFlight;
+    inFlight = null;
+    try { chrome.runtime.sendMessage({type:"cancel", session, revision}).catch(() => {}); } catch {}
   }
 
   function clear() {
@@ -81,90 +100,142 @@
     state.failed = false;
     token++;
     clearTimeout(debounce);
+    clearTimeout(seekDelay);
+    seekFrom = "";
+    cancelRequest();
     context = [];
     render();
   }
 
-  function schedule() {
-    const value = read();
-    if (seen === value) {
-      if (zh) render();
-      return;
-    }
-    seen = value;
-    render();
-    clearTimeout(debounce);
-    debounce = setTimeout(() => {
-      if (read() !== value || value === current) return;
-      if (current) context = [...context, current].slice(-3);
-      current = value;
-      zh = "";
-      state.failed = false;
-      token++;
-      if (value) {
-        state.read++;
-        arrival = performance.now();
-      }
-      render();
-      void translate();
-    }, value ? 65 : 95);
+  function resetStats() {
+    state.read = state.shown = state.cacheHits = state.failures = 0;
+    state.samples = [];
+    replay.clear();
   }
 
-  async function translate() {
-    if (active || !current || !config.enabled || lastStarted === token) return;
-    active = true;
-    const revision = token;
-    lastStarted = revision;
+  function schedule(layout = false) {
+    if (route !== episodeId()) { sync(); return; }
+    const value = read();
+    if (seekFrom && value === seekFrom) return;
+    if (value) seekFrom = "";
+    if (seen === value) {
+      if (zh && (layout || !host.isConnected)) render();
+      return;
+    }
+    arrival = performance.now();
+    seen = value;
+    const revision = ++token;
+    clearTimeout(debounce);
+    zh = "";
+    state.failed = false;
+    function commit() {
+      if (revision !== token) return;
+      if (route !== episodeId() || read() !== value) { sync(); return; }
+      if (current && current !== value) context = [...context, current].slice(-3);
+      current = value;
+      if (!value) { cancelRequest(); return; }
+      state.read++;
+      if (replay.has(value)) {
+        cancelRequest();
+        display(replay.get(value), true);
+      } else {
+        void translate(revision, false);
+      }
+    }
+    if (value && replay.has(value)) { commit(); return; }
+    render();
+    // Coalesce line-by-line DOM updates, but avoid a fixed delay for cached dialogue.
+    debounce = setTimeout(commit, value ? 12 : 35);
+  }
+
+  function display(text, cached) {
+    state.failed = false;
+    zh = text;
+    replay.set(current, text);
+    if (replay.size > 12000) replay.delete(replay.keys().next().value);
+    render();
+    if (!host.isConnected) return;
+    state.shown++;
+    if (cached) state.cacheHits++;
+    state.samples.push(Math.round(performance.now() - arrival));
+    if (state.samples.length > 100) state.samples.shift();
+  }
+
+  function valid(revision) {
+    return revision === token && current && config.enabled && route === episodeId() && read() === current;
+  }
+
+  async function translate(revision, retry) {
+    if (!valid(revision)) return;
+    inFlight = revision;
     try {
       const result = await chrome.runtime.sendMessage({
         type: "translate", cue: current, context: config.context ? context : [],
-        model: config.model, episode: route,
+        model: config.model, episode: route, session, revision, useContext:config.context,
         sourceLanguage: config.sourceLanguage, targetLanguage: config.targetLanguage
       });
-      if (revision !== token || read() !== current) return;
+      if (!valid(revision)) return;
       if (!result?.text) throw new Error(result?.error || "本地翻译未返回结果");
-      zh = result.text;
-      state.shown++;
-      if (result.cached) state.cacheHits++;
-      state.samples.push(Math.round(performance.now() - arrival));
-      if (state.samples.length > 100) state.samples.shift();
-      render();
+      display(result.text, result.cached);
     } catch {
-      if (revision === token) state.failed = true;
+      if (!valid(revision)) return;
+      if (!retry) state.failures++;
+      state.failed = true;
+      render();
+      if (!retry) debounce = setTimeout(() => void translate(revision, true), 1200);
     } finally {
-      active = false;
-      if (revision !== token) void translate();
+      if (inFlight === revision) inFlight = null;
     }
   }
 
   function sync() {
-    const next = /^\/watch\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? "";
+    if (stopped) return;
+    const next = episodeId();
     if (next !== route) {
       route = next;
+      seek = false;
       clear();
-      state.read = state.shown = state.cacheHits = 0;
-      state.samples = [];
+      resetStats();
+      if (!route) config = {...subtitleSettings};
+      else void checkDesktop();
     }
     const player = route && config.enabled ? document.querySelector("video") : null;
-    if (player !== video) {
+    const replaced = player !== video;
+    if (replaced) {
       mediaEvents.abort();
       mediaEvents = new AbortController();
       video = player;
       seek = false;
       clear();
       const signal = mediaEvents.signal;
-      video?.addEventListener("seeking", () => { seek = true; clear(); }, {signal});
-      video?.addEventListener("seeked", () => { seek = false; schedule(); }, {signal});
+      video?.addEventListener("seeking", () => {
+        const before = seen || seekFrom;
+        seek = true;
+        clear();
+        seekFrom = before;
+      }, {signal});
+      video?.addEventListener("seeked", () => {
+        seek = false;
+        render();
+        schedule();
+        if (seekFrom) seekDelay = setTimeout(() => { seekFrom = ""; schedule(); }, 250);
+      }, {signal});
+      video?.addEventListener("emptied", () => { seek = false; clear(); }, {signal});
       video?.addEventListener("resize", render, {signal});
       render();
     }
     const layer = video ? document.querySelector(selector) : null;
-    if (layer !== source) {
+    if (layer !== source || replaced) {
       observer.disconnect();
+      structure.disconnect();
       source = layer;
       if (source) observer.observe(source, {
         subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["style", "class"]
       });
+      if (video && document.body) {
+        // Catch wholesale replacement of the timed-text node between safety polls.
+        structure.observe(document.body, {subtree:true, childList:true});
+      }
       schedule();
       render();
       return;
@@ -174,7 +245,8 @@
 
   addEventListener("resize", render);
   document.addEventListener("fullscreenchange", render);
-  setInterval(sync, 250);
+  addEventListener("popstate", sync);
+  const poll = setInterval(sync, 250);
 
   function applySettings(desktop) {
     const next = {...subtitleSettings, ...desktop};
@@ -182,35 +254,43 @@
     if (!changedKeys.length) return;
     config = next;
     const languageChanged = changedKeys.includes("sourceLanguage") || changedKeys.includes("targetLanguage");
-    if (languageChanged) {
-      state.read = state.shown = state.cacheHits = 0;
-      state.samples = [];
-    }
+    if (languageChanged || changedKeys.includes("model") || changedKeys.includes("context")) resetStats();
     if (languageChanged || ["enabled", "model", "context"].some(key => changedKeys.includes(key))) clear();
     sync();
     render();
   }
 
   async function checkDesktop() {
-    if (!route || checkingDesktop) return;
+    if (!route || checkingDesktop || stopped) return;
     checkingDesktop = true;
     try {
       const average = state.samples.length
         ? Math.round(state.samples.reduce((sum, value) => sum + value, 0) / state.samples.length) : 0;
-      const phase = !config.enabled ? "stopped" : !seen ? "waiting"
-        : state.failed ? "error" : seen === current && zh ? "displaying" : "translating";
+      const ordered = [...state.samples].sort((a,b) => a-b);
+      const phase = !config.enabled ? "stopped" : !video ? "loading" : seek ? "seeking"
+        : document.fullscreenElement instanceof HTMLVideoElement ? "native" : state.failed ? "error"
+        : seen && (seen !== current || !zh) ? "translating" : video.paused ? "paused"
+        : seen ? "displaying" : "waiting";
       const result = await chrome.runtime.sendMessage({
-        type: "desktopSettings", stats: [state.read, state.shown, state.cacheHits, average], phase
+        type: "desktopSettings", episode: route, stats: [state.read, state.shown, state.cacheHits, average], phase, protocol:3,
+        timing: [state.samples.at(-1) ?? 0, ordered[Math.ceil(ordered.length * .95)-1] ?? 0, state.failures]
       });
-      applySettings(result?.desktop);
+      if (route && !stopped) applySettings(result?.desktop);
     } catch {
       applySettings();
+      if (!chrome.runtime?.id) {
+        stopped = true;
+        clearInterval(poll);
+        clearInterval(heartbeat);
+        structure.disconnect();
+        observer.disconnect();
+        mediaEvents.abort();
+      }
     } finally {
       checkingDesktop = false;
     }
   }
 
-  setInterval(checkDesktop, 350);
+  const heartbeat = setInterval(checkDesktop, 350);
   sync();
-  void checkDesktop();
 })();

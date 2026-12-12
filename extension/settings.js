@@ -4,6 +4,7 @@ globalThis.subtitleSettings = Object.freeze({
   sourceLanguage: "ja",
   targetLanguage: "zh-CN",
   chineseOnly: false,
+  fallbackOnError: false,
   followSubtitle: true,
   context: true,
   font: "Noto Sans SC",

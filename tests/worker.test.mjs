@@ -10,7 +10,7 @@ let resolveChat;
 const chat = new Promise(resolve => { resolveChat = resolve; });
 const code = await readFile(new URL("../extension/worker.js", import.meta.url), "utf8");
 vm.runInNewContext(code, {
-  AbortSignal,
+  AbortSignal, AbortController, setTimeout, clearTimeout,
   chrome: {runtime: {getURL: file => extension + file, onMessage: {addListener: fn => { listener = fn; }}}},
   async fetch(url, options) {
     samples.push({url, options});
@@ -37,6 +37,7 @@ assert.equal(samples.length, 1);
 assert.equal(samples[0].options.redirect, "error");
 assert.equal(JSON.parse(samples[0].options.body).model, "qwen3:4b-instruct");
 assert.match(JSON.parse(samples[0].options.body).messages[0].content, /日语对白.*简体中文/);
+assert.equal(JSON.parse(samples[0].options.body).messages[1].content, "行こう");
 resolveChat();
 assert.equal((await first).text, "走吧。");
 assert.equal((await duplicate).text, "走吧。");
@@ -65,4 +66,41 @@ assert.equal((await send({type:"desktopSettings", stats:[3,2,1,125],phase:"displ
 assert.equal(samples.at(-1).options.headers["X-Netflix-Subtitle-Stats"], "3,2,1,125");
 assert.equal(samples.at(-1).options.headers["X-Netflix-Subtitle-State"], "displaying");
 assert.equal(samples.at(-1).options.headers["X-Netflix-Subtitle-Languages"], "1");
-console.log("PASS: local-only translation, desktop bridge, default pair, language switching, prompt and cache isolation");
+await send({type:"desktopSettings", stats:[12,10,1,100], phase:"paused", timing:[12,170,1], protocol:3},watch);
+assert.equal(samples.at(-1).options.headers["X-Netflix-Subtitle-Timing"], "12,170,1");
+assert.equal(samples.at(-1).options.headers["X-Netflix-Subtitle-State"], "paused");
+assert.equal(samples.at(-1).options.headers["X-Netflix-Subtitle-Protocol"], "3");
+assert.equal(await send(request,{url:"https://www.netflix.com/watch/123fake"}),null);
+const fromBrowse = {url:"https://www.netflix.com/browse",frameId:0,tab:{url:watch.url}};
+assert.equal((await send(request,fromBrowse)).cached,true);
+assert.equal(await send(request,{...fromBrowse,frameId:2}),null);
+assert.equal(await send(request,{...fromBrowse,tab:{url:"https://www.netflix.com/browse"}}),null);
+assert.equal(await send(request,{...fromBrowse,url:"https://example.org/"}),null);
+assert.equal(await send({...request,episode:"122"},fromBrowse),null);
+assert.equal((await send(request,{...fromBrowse,tab:{}})).cached,true);
+assert.equal((await send({...request, useContext:false, context:["前文"]},watch)).cached,false);
+assert.doesNotMatch(JSON.parse(samples.at(-1).options.body).messages[0].content, /前文"|参考对白/);
+const one = {...request,session:"window1",revision:10,cue:"古い"};
+const two = {...one,session:"window2",revision:11};
+const shared = send(one,watch);
+const signal = samples.at(-1).options.signal;
+const same = send(two,watch);
+assert.equal(samples.at(-1).options.signal, signal);
+const next = send({...one,revision:12,cue:"新しい"},watch);
+assert.equal(signal.aborted,false,"the other client is still waiting");
+const nextSignal = samples.at(-1).options.signal;
+void send({...one,type:"cancel"},watch);
+assert.equal(nextSignal.aborted,false,"an old cancel cannot abort the new request");
+void send({...two,type:"cancel"},watch);
+assert.equal(signal.aborted,true,"last subscriber left");
+assert.ok((await shared).error);
+assert.ok((await same).error);
+assert.equal((await next).text,"走吧。");
+assert.equal((await send(one,watch)).cached,false,"discard late result instead of poisoning cache");
+const oldJob = send({...one,cue:"取り消し",revision:14},watch);
+const oldSignal = samples.at(-1).options.signal;
+const newJob = send({...one,cue:"最新",revision:15},watch);
+assert.equal(oldSignal.aborted,true);
+assert.ok((await oldJob).error);
+assert.equal((await newJob).text,"走吧。");
+console.log("PASS: local-only translation, desktop bridge, prompts, timing, cache isolation, cancellation and shared jobs");

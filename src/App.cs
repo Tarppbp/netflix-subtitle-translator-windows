@@ -13,6 +13,9 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.3.0.0")]
+
 internal sealed class Preferences
 {
     public string Model { get; set; }
@@ -25,6 +28,7 @@ internal sealed class Preferences
     public int Stroke { get; set; }
     public int Opacity { get; set; }
     public bool ChineseOnly { get; set; }
+    public bool FallbackOnError { get; set; }
     public bool Context { get; set; }
     public bool FollowSubtitle { get; set; }
     public int TypographyVersion { get; set; }
@@ -63,6 +67,9 @@ internal sealed class ControlPanel : Window
     private readonly Queue<string> events = new Queue<string>();
     private readonly TextBlock readout = new TextBlock();
     private readonly TextBlock performance = new TextBlock();
+    private readonly TextBlock engineLabel = new TextBlock();
+    private readonly TextBlock example = new TextBlock();
+    private readonly Button demo = new Button();
     private readonly ComboBox models = new ComboBox();
     private readonly Button toggle = new Button();
     private readonly TextBox log = new TextBox();
@@ -77,6 +84,10 @@ internal sealed class ControlPanel : Window
     private string recentModel;
     private DateTime lastModelResponse;
     private bool reading, translating, enabled, quitting, loading;
+    private bool checkingModels, modelFound, checkingExample;
+    private string[] installed = new string[0];
+    private CancellationTokenSource exampleCancel;
+    private string lastConnection = "";
     private bool wasForeground;
     private bool telemetry;
     private int generation, received, hits, successes, overlays, eventReads;
@@ -122,9 +133,9 @@ internal sealed class ControlPanel : Window
         desktopControl = new DesktopControl();
         desktopControl.Publish(false, config);
         Title = "Netflix 字幕翻译";
-        Width = 504;
-        Height = 790;
-        MinWidth = 450;
+        Width = 520;
+        Height = 820;
+        MinWidth = 458;
         MinHeight = 530;
         ShowInTaskbar = true;
         Background = Brush("#F3F6FA");
@@ -133,25 +144,47 @@ internal sealed class ControlPanel : Window
         FontSize = 14;
         Resources.Add(typeof(Button), ButtonStyle());
 
-        var body = new StackPanel { Margin = new Thickness(22) };
+        var body = new StackPanel { Margin = new Thickness(20,16,20,16) };
         var scroll = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Content = scroll;
-        body.Children.Add(new TextBlock { Text = "Netflix 字幕翻译", FontSize = 28,
-            FontWeight = FontWeights.SemiBold, Margin = new Thickness(2, 0, 0, 14) });
+        var heading = new DockPanel { Margin = new Thickness(2,0,2,14) };
+        var version = new TextBlock { Text = "v0.3.0", FontSize = 13, Foreground = Brush("#506179"),
+            VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(version, Dock.Right);
+        heading.Children.Add(version);
+        heading.Children.Add(new TextBlock { Text = "Netflix 字幕翻译", FontSize = 25,
+            FontWeight = FontWeights.SemiBold });
+        body.Children.Add(heading);
         var playback = new StackPanel();
         readout.TextWrapping = TextWrapping.Wrap;
         readout.FontWeight = FontWeights.SemiBold;
+        readout.FontSize = 17;
         playback.Children.Add(readout);
         performance.Foreground = Brush("#4D5D73");
         performance.TextWrapping = TextWrapping.Wrap;
-        performance.Margin = new Thickness(0, 5, 0, 12);
+        performance.Margin = new Thickness(0, 6, 0, 12);
+        performance.ToolTip = "播放页耗时从读到原字幕算到写入译文。统计最近 100 条已显示的译文，含缓存。P95 表示其中 95% 的耗时不超过该值。";
         playback.Children.Add(performance);
         toggle.Background = Brush("#215FCC");
         toggle.Foreground = Brushes.White;
         toggle.BorderBrush = Brush("#215FCC");
-        toggle.Margin = new Thickness(0, 0, 0, 12);
+        toggle.MinHeight = 36;
         toggle.Click += delegate { SetEnabled(!enabled); };
-        playback.Children.Add(toggle);
+        var actions = new DockPanel { Margin = new Thickness(0, 0, 0, 13) };
+        demo.Content = "试译一句";
+        demo.Margin = new Thickness(8,0,0,0);
+        demo.Padding = new Thickness(16,6,16,6);
+        demo.ToolTip = "用内置例句检查本机翻译，不需要打开 Netflix。";
+        demo.Click += async delegate { await TestTranslation(); };
+        DockPanel.SetDock(demo, Dock.Right);
+        actions.Children.Add(demo);
+        actions.Children.Add(toggle);
+        playback.Children.Add(actions);
+        example.Visibility = Visibility.Collapsed;
+        example.TextWrapping = TextWrapping.Wrap;
+        example.Foreground = Brush("#244C87");
+        example.Margin = new Thickness(0,0,0,12);
+        playback.Children.Add(example);
         body.Children.Add(Card(playback));
 
         var settings = new StackPanel();
@@ -161,7 +194,11 @@ internal sealed class ControlPanel : Window
         form.ColumnDefinitions.Add(new ColumnDefinition());
         settings.Children.Add(form);
         body.Children.Add(Card(settings));
-        AddRow(form, "翻译引擎", Choice(new[] {"Ollama · 本机"}, "Ollama · 本机"));
+        engineLabel.Foreground = Brush("#3D5771");
+        engineLabel.TextWrapping = TextWrapping.Wrap;
+        engineLabel.VerticalAlignment = VerticalAlignment.Center;
+        engineLabel.Text = "正在检测本机 Ollama";
+        AddRow(form, "本地引擎", engineLabel);
         models.Items.Add(config.Model);
         models.SelectedItem = config.Model;
         models.SelectionChanged += delegate
@@ -169,14 +206,17 @@ internal sealed class ControlPanel : Window
             var model = models.SelectedItem as string;
             if (loading || model == null || model == config.Model) return;
             config.Model = model;
+            ResetExample();
+            ShowModelStatus();
             if (requestCancel != null) requestCancel.Cancel();
             RestartCue();
             if (enabled) WarmModel();
             Save();
         };
         var modelRow = new DockPanel();
-        var reload = new Button { Content = "刷新模型", Padding = new Thickness(8, 3, 8, 3) };
-        reload.Click += async delegate { await RefreshModels(); };
+        var reload = new Button { Content = "重新连接", Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(6,0,0,0) };
+        reload.ToolTip = "检测或启动本地 Ollama 并刷新模型列表，保留当前设置。";
+        reload.Click += async delegate { await RefreshModels(true); };
         DockPanel.SetDock(reload, Dock.Right);
         modelRow.Children.Add(reload);
         modelRow.Children.Add(models);
@@ -184,9 +224,14 @@ internal sealed class ControlPanel : Window
         AddRow(form, "源字幕语言", LanguageChoice(config.SourceLanguageCode, code => config.SourceLanguageCode = code));
         AddRow(form, "目标字幕语言", LanguageChoice(config.TargetLanguageCode, code => config.TargetLanguageCode = code));
         var chineseOnly = new CheckBox { Content = "只显示译文", IsChecked = config.ChineseOnly };
+        var fallback = new CheckBox { Content = "翻译失败时显示原文", IsChecked = config.FallbackOnError,
+            IsEnabled = config.ChineseOnly, Margin = new Thickness(24,0,0,0) };
+        fallback.ToolTip = "仅译文模式下，当前句出错时临时恢复原字幕。双语模式始终保留原文。";
+        fallback.Click += delegate { config.FallbackOnError = fallback.IsChecked == true; Save(); };
         chineseOnly.Click += delegate
         {
             config.ChineseOnly = chineseOnly.IsChecked == true;
+            fallback.IsEnabled = config.ChineseOnly;
             if (requestCancel != null) requestCancel.Cancel();
             if (config.ChineseOnly) playbackWatch.Pause();
             current = null;
@@ -197,9 +242,11 @@ internal sealed class ControlPanel : Window
             if (enabled && !config.ChineseOnly) RequestRead();
         };
         chineseOnly.FontWeight = FontWeights.SemiBold;
-        playback.Children.Add(chineseOnly);
+        var modes = new StackPanel { Orientation = Orientation.Horizontal };
+        modes.Children.Add(chineseOnly);
+        modes.Children.Add(fallback);
+        playback.Children.Add(modes);
         var follow = new CheckBox { Content = "跟随 Netflix 原字幕位置", IsChecked = config.FollowSubtitle };
-        follow.Click += delegate { config.FollowSubtitle = follow.IsChecked == true; AppearanceChanged(); };
         AddRow(form, "字幕位置", follow);
         var context = new CheckBox { Content = "参考最近三条字幕", IsChecked = config.Context };
         context.Click += delegate
@@ -226,7 +273,13 @@ internal sealed class ControlPanel : Window
         };
         AddRow(form, "字幕颜色", color);
         AddSlider(form, "字号", 18, 76, config.Size, value => config.Size = value);
-        AddSlider(form, "手动位置 (%)", 5, 75, config.Bottom, value => config.Bottom = value);
+        var position = AddSlider(form, "手动位置 (%)", 5, 75, config.Bottom, value => config.Bottom = value);
+        position.IsEnabled = !config.FollowSubtitle;
+        follow.Click += delegate {
+            config.FollowSubtitle = follow.IsChecked == true;
+            position.IsEnabled = !config.FollowSubtitle;
+            AppearanceChanged();
+        };
         AddSlider(form, "描边", 0, 8, config.Stroke, value => config.Stroke = value);
         AddSlider(form, "背景不透明度", 0, 100, config.Opacity, value => config.Opacity = value);
         log.IsReadOnly = true;
@@ -310,7 +363,7 @@ internal sealed class ControlPanel : Window
         grid.Children.Add(input);
     }
 
-    private void AddSlider(Grid form, string label, int min, int max, int initial, Action<int> update)
+    private FrameworkElement AddSlider(Grid form, string label, int min, int max, int initial, Action<int> update)
     {
         var row = new DockPanel();
         var value = new TextBlock { Text = initial.ToString(), Width = 36, TextAlignment = TextAlignment.Right };
@@ -326,6 +379,7 @@ internal sealed class ControlPanel : Window
         row.Children.Add(value);
         row.Children.Add(slider);
         AddRow(form, label, row);
+        return row;
     }
 
     private void AppearanceChanged()
@@ -345,6 +399,7 @@ internal sealed class ControlPanel : Window
     private void ExitApp()
     {
         quitting = true;
+        ResetExample();
         ticker.Stop();
         playbackWatch.Dispose();
         desktopControl.Dispose();
@@ -355,20 +410,81 @@ internal sealed class ControlPanel : Window
         Application.Current.Shutdown();
     }
 
+    private void ShowModelStatus()
+    {
+        modelFound = installed.Contains(config.Model);
+        engineLabel.Text = modelFound ? "Ollama 已连接  ·  " + installed.Length + " 个本地模型"
+            : "本机缺少此模型，请换用已安装的模型";
+    }
+
+    private void ResetExample()
+    {
+        if (exampleCancel != null) exampleCancel.Cancel();
+        example.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task TestTranslation()
+    {
+        if (checkingExample || quitting) return;
+        checkingExample = true;
+        demo.IsEnabled = false;
+        example.Visibility = Visibility.Visible;
+        var cancel = new CancellationTokenSource();
+        exampleCancel = cancel;
+        try
+        {
+            if (config.SameLanguage) { example.Text = "源语言和目标语言相同，请先选择不同的语言。"; return; }
+            example.Text = "正在用本机模型试译…";
+            if (!modelFound && !checkingModels) await RefreshModels(true);
+            cancel.Token.ThrowIfCancellationRequested();
+            if (!modelFound) { example.Text = "模型尚未就绪。请检查下方的本地引擎状态。"; return; }
+            string cue = SubtitleLanguage.Find(config.SourceLanguageCode, SubtitleLanguage.DefaultSource).Example;
+            var elapsed = Stopwatch.StartNew();
+            string text = await engine.Translate(cue, new string[0], config.Model, cancel.Token,
+                config.SourceLanguageCode, config.TargetLanguageCode);
+            cancel.Token.ThrowIfCancellationRequested();
+            example.Text = String.Format("本机试译  ·  {0} ms\n{1}  →  {2}", elapsed.ElapsedMilliseconds, cue, text);
+            WriteLog("内置例句试译成功，模型耗时 " + elapsed.ElapsedMilliseconds + " ms。");
+        }
+        catch (OperationCanceledException) {}
+        catch (Exception) { example.Text = "试译失败。请点「重新连接」并检查所选模型。"; }
+        finally
+        {
+            cancel.Dispose();
+            exampleCancel = null;
+            checkingExample = false;
+            demo.IsEnabled = true;
+        }
+    }
+
     private async Task RefreshModels(bool startEngine = false)
     {
+        if (checkingModels) return;
+        checkingModels = true;
+        engineLabel.Text = "正在连接本机 Ollama…";
         try
         {
             string[] names = await AvailableModels(startEngine);
+            if (quitting) return;
+            installed = names;
             loading = true;
             models.Items.Clear();
             foreach (string model in names) models.Items.Add(model);
             if (!names.Contains(config.Model)) models.Items.Add(config.Model);
             models.SelectedItem = config.Model;
             loading = false;
+            ShowModelStatus();
+            if (modelFound && enabled && !checkingExample && (warmup == null || warmup.IsCompleted)) WarmModel();
             WriteLog(names.Length == 0 ? "Ollama 在线，尚无本地模型。" : "检测到 " + names.Length + " 个本地模型。");
         }
-        catch (Exception) { WriteLog("模型列表不可用，请确认本地 Ollama 已启动。"); }
+        catch (Exception)
+        {
+            installed = new string[0];
+            modelFound = false;
+            engineLabel.Text = "Ollama 未连接，请点「重新连接」";
+            WriteLog("模型列表不可用，请确认本地 Ollama 已启动。");
+        }
+        finally { loading = checkingModels = false; }
     }
 
     private async Task<string[]> AvailableModels(bool startEngine)
@@ -397,8 +513,13 @@ internal sealed class ControlPanel : Window
         desktopControl.Publish(value, config);
         ticker.Interval = value ? ActiveInterval : IdleInterval;
         if (!value && requestCancel != null) requestCancel.Cancel();
-        if (!value) playbackWatch.Pause();
-        if (value) WarmModel();
+        if (!value)
+        {
+            playbackWatch.Pause();
+            if (modelFound) ShowModelStatus();
+        }
+        if (value && modelFound) WarmModel();
+        else if (value && IsLoaded && !checkingModels) RetryEngine();
         else if (warmupCancel != null) warmupCancel.Cancel();
         InvalidateCue();
         previous.Clear();
@@ -406,24 +527,41 @@ internal sealed class ControlPanel : Window
         episode = null;
         playbackPosition = null;
         wasForeground = false;
-        WriteLog(value ? "开始读取 Netflix 官方应用。" : "字幕翻译已停止。");
+        WriteLog(value ? "开始等待 Netflix 播放页。" : "字幕翻译已停止。");
         UpdateStatus();
         Render();
         if (value && !config.ChineseOnly) RequestRead();
     }
 
+    private async void RetryEngine() { await RefreshModels(true); }
+
     private void WarmModel()
     {
         if (warmupCancel != null) warmupCancel.Cancel();
+        if (config.SameLanguage || !modelFound) return;
+        engineLabel.Text = "Ollama 已连接  ·  正在预热模型…";
         warmupCancel = new CancellationTokenSource();
         warmup = TryWarmModel(config.Model, warmupCancel);
     }
 
     private async Task TryWarmModel(string model, CancellationTokenSource cancel)
     {
-        try { await engine.WarmUp(model, cancel.Token); }
-        catch (HttpRequestException) {}
-        catch (OperationCanceledException) {}
+        try
+        {
+            await engine.WarmUp(model, cancel.Token);
+            if (warmupCancel == cancel && !cancel.IsCancellationRequested)
+                engineLabel.Text = "Ollama 已连接  ·  预热完成";
+        }
+        catch (HttpRequestException)
+        {
+            if (warmupCancel == cancel && !cancel.IsCancellationRequested)
+                engineLabel.Text = "预热失败，请点「重新连接」";
+        }
+        catch (OperationCanceledException)
+        {
+            if (warmupCancel == cancel && !cancel.IsCancellationRequested)
+                engineLabel.Text = "预热超时，可用「试译一句」检查";
+        }
         finally
         {
             if (warmupCancel == cancel) warmupCancel = null;
@@ -443,6 +581,7 @@ internal sealed class ControlPanel : Window
             var selected = choice.SelectedValue as string;
             if (selected == null) return;
             setLanguage(selected);
+            ResetExample();
             if (requestCancel != null) requestCancel.Cancel();
             previous.Clear();
             received = hits = successes = 0;
@@ -509,7 +648,7 @@ internal sealed class ControlPanel : Window
         try
         {
             var sample = await playbackWatch.ReadAsync();
-            if (quitting || !enabled || revision != generation) return;
+            if (quitting || !enabled || revision != generation || desktopControl.Connected) return;
             if (current != null && (sample == null || sample.Window != current.Window || sample.Episode != episode))
             {
                 InvalidateCue();
@@ -682,23 +821,36 @@ internal sealed class ControlPanel : Window
     private void UpdateStatus()
     {
         toggle.Content = enabled ? "停止翻译" : "开始翻译";
-        readout.Text = !enabled ? "已停止"
+        bool connected = desktopControl.Connected;
+        string phase = connected ? desktopControl.PlayerStatus : "";
+        string connection = !enabled ? "" : connected
+            ? (desktopControl.Legacy ? "检测到旧版播放页。" : "已连接新版字幕播放页。")
+            : current != null ? "正在使用 Windows 无障碍读取。" : "等待 Netflix 播放页连接。";
+        if (connection != lastConnection && connection.Length > 0) WriteLog(connection);
+        lastConnection = connection;
+        readout.Text = !enabled ? "翻译已停止"
             : config.SameLanguage ? "源语言与目标语言相同 · 显示原字幕"
-            : desktopControl.Connected ? (config.ChineseOnly ? "已连接 · 仅译文" : "已连接 · 双语")
-            : config.ChineseOnly ? (!desktopControl.IsListening ? "字幕控制接口未启动"
-                : "等待 Netflix 字幕扩展连接。请打开或刷新播放页。")
-            : current == null ? "等待 Netflix 官方应用进入播放页"
+            : connected ? (config.ChineseOnly ? "仅译文" : "双语") + "  ·  " + (phase.Length == 0 ? "已连接" : phase)
+            : config.ChineseOnly && !desktopControl.IsListening ? "字幕控制接口未启动"
+            : config.ChineseOnly || current == null ? "等待 Netflix 播放页"
             : error.Length > 0 ? error : current.Window != NetflixReader.GetForegroundWindow() ? "已连接 · 切回 Netflix 继续翻译"
             : source.Length == 0 ? "已连接 · 等待原字幕"
             : chinese.Length == 0 ? "已读到字幕 · 翻译中" : "同步显示中";
         string placement = !config.FollowSubtitle ? "使用手动字幕位置"
             : config.ChineseOnly ? "译文放在原字幕位置" : "译文显示在原字幕上方";
-        string playerStatus = enabled ? desktopControl.PlayerStatus : "";
-        performance.Text = desktopControl.Connected ? placement +
-            (playerStatus.Length == 0 ? "" : " · " + playerStatus) + "\n" + desktopControl.Statistics
-            : config.ChineseOnly ? placement
+        performance.Text = !enabled ? "打开 Netflix 并选好原字幕，或先试译一句。"
+            : config.SameLanguage ? "选择不同的目标语言即可继续翻译。"
+            : connected ? (desktopControl.Legacy ? "播放页仍在使用旧版，请重载扩展并刷新播放页。" : placement) +
+                (desktopControl.Statistics.Length == 0 ? "" : "\n" + desktopControl.Statistics)
+            : config.ChineseOnly && !desktopControl.IsListening ? "本机端口 17435 不可用，请检查是否已被占用。"
+            : config.ChineseOnly || current == null ? "在 Netflix 打开影片，选好原字幕。已在播放时可按 Ctrl+R 刷新播放页。"
             : String.Format("已读 {0} 条 · 缓存命中 {1} 次 · 本句 {2:F0} ms\n缓存 {3}/{4} 条 · 模型平均 {5:F0} ms",
             received, hits, lastVisibleLatency, cache.Count, CacheCapacity, latencies.Count == 0 ? 0 : latencies.Average());
+        if (telemetry && enabled && connected && DateTime.UtcNow >= nextTelemetry)
+        {
+            WriteLog("播放页采样 " + phase + "  " + desktopControl.Statistics.Replace("\n", "  "));
+            nextTelemetry = DateTime.UtcNow.AddSeconds(3);
+        }
     }
 
     private void WriteLog(string text)
@@ -736,6 +888,7 @@ internal sealed class ControlPanel : Window
             config.Stroke = Math.Max(0, Math.Min(8, saved.Stroke));
             config.Opacity = Math.Max(0, Math.Min(100, saved.Opacity));
             config.ChineseOnly = saved.ChineseOnly;
+            config.FallbackOnError = saved.FallbackOnError;
             config.Context = saved.Context;
             config.FollowSubtitle = saved.FollowSubtitle;
         }
